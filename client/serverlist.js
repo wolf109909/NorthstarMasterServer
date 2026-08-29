@@ -32,6 +32,9 @@ module.exports = ( fastify, opts, done ) => {
 			delete copy.ip
 			delete copy.port
 			delete copy.authPort
+			delete copy.publicHost
+			delete copy.publicAuthPort
+			delete copy.publicAddress
 			delete copy.password
 			delete copy.serverAuthToken
 			
