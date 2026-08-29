@@ -3,10 +3,34 @@ const crypto = require( "crypto" )
 const { GameServer, GetGameServers, AddGameServer, RemoveGameServer } = require( path.join( __dirname, "../shared/gameserver.js" ) )
 const asyncHttp = require( path.join( __dirname, "../shared/asynchttp.js" ) ) 
 const pjson = require( path.join( __dirname, "../shared/pjson.js" ) )
+const { ParsePublicHost, ParsePublicAuthPort, AsyncResolvePublicAddress, GetHostHeader } = require( path.join( __dirname, "../shared/publicendpoint.js" ) )
 const Filter = require('bad-words')
 let filter = new Filter();
 
 const VERIFY_STRING = "I am a northstar server!"
+const UPDATABLE_SERVER_KEYS = new Set( [ "name", "description", "playerCount", "maxPlayers", "map", "playlist", "password" ] )
+
+async function AsyncVerifyServer( host, address, port )
+{
+	try
+	{
+		let authServerResponse = await asyncHttp.request( {
+			method: "GET",
+			host: address,
+			port: port,
+			path: "/verify",
+			headers: { Host: GetHostHeader( host, port ) },
+			timeout: 5000,
+			maxResponseSize: 64
+		})
+
+		return authServerResponse && authServerResponse.toString() == VERIFY_STRING
+	}
+	catch ( ex )
+	{
+		return false
+	}
+}
 
 async function SharedTryAddServer( request )
 {
@@ -26,16 +50,6 @@ async function SharedTryAddServer( request )
 		catch ( ex ) {}
 	}
 
-	let authServerResponse = await asyncHttp.request( {
-		method: "GET",
-		host: request.ip,
-		port: request.query.authPort,
-		path: "/verify"
-	})
-	
-	if ( !authServerResponse || authServerResponse.toString() != VERIFY_STRING )
-		return { success: false }
-	
 	// pdiff stuff
 	if ( modInfo && modInfo.Mods )
 	{
@@ -70,9 +84,15 @@ async function SharedTryAddServer( request )
 	if ( typeof request.query.authPort == 'string' )
 		request.query.authPort = parseInt( request.query.authPort ) 
 
+	let publicHost = ParsePublicHost( request.query.public_host, request.ip )
+	let publicAuthPort = ParsePublicAuthPort( request.query.public_auth_port, request.query.authPort )
+	let publicAddress = publicHost ? await AsyncResolvePublicAddress( publicHost, request.ip ) : null
+	if ( !publicHost || !publicAuthPort || !publicAddress || !( await AsyncVerifyServer( publicHost, publicAddress, publicAuthPort ) ) )
+		return { success: false }
+
 	let name = filter.clean( request.query.name )
 	let description = request.query.description == "" ? "" : filter.clean( request.query.description )
-	let newServer = new GameServer( name, description, playerCount, request.query.maxPlayers, request.query.map, request.query.playlist, request.ip, request.query.port, request.query.authPort, request.query.password, modInfo )
+	let newServer = new GameServer( name, description, playerCount, request.query.maxPlayers, request.query.map, request.query.playlist, request.ip, request.query.port, request.query.authPort, request.query.password, modInfo, publicHost, publicAuthPort, publicAddress )
 	AddGameServer( newServer )
 
 	return {
@@ -100,7 +120,9 @@ module.exports = ( fastify, opts, done ) => {
 				map: { type: "string" }, // the map the server is on
 				playlist: { type: "string" }, // the playlist the server is using
 				maxPlayers: { type: "integer" }, // the maximum number of players the server accepts
-				password: { type: "string" } // the server's password, if 0 length, the server does not accept a password
+				password: { type: "string" }, // the server's password, if 0 length, the server does not accept a password
+				public_host: { type: "string", minLength: 1, maxLength: 253 }, // optional public hostname or IP advertised to clients
+				public_auth_port: { type: "integer", minimum: 1, maximum: 65535 } // optional public port for the server's HTTP auth server
 			}
 		}
 	},
@@ -152,17 +174,60 @@ module.exports = ( fastify, opts, done ) => {
 		else if ( request.ip != server.ip ) // dont update if the server isnt the one sending the heartbeat
 			return null
 
+		let hasPublicHost = Object.prototype.hasOwnProperty.call( request.query, "public_host" )
+		let hasPublicAuthPort = Object.prototype.hasOwnProperty.call( request.query, "public_auth_port" )
+		let hasLegacyAuthPort = Object.prototype.hasOwnProperty.call( request.query, "authPort" )
+		let currentPublicHost = server.publicHost || server.ip
+		let currentPublicAuthPort = server.publicAuthPort || server.authPort
+		let legacyAuthPort = ParsePublicAuthPort( request.query.authPort, server.authPort )
+		if ( hasLegacyAuthPort && !legacyAuthPort )
+			return { success: false }
+
+		let requestedPublicAuthPort = hasPublicAuthPort ? request.query.public_auth_port : undefined
+		if ( !hasPublicAuthPort && hasLegacyAuthPort && legacyAuthPort != server.authPort && currentPublicAuthPort == server.authPort )
+			requestedPublicAuthPort = legacyAuthPort
+
+		let publicHost = ParsePublicHost( request.query.public_host, currentPublicHost )
+		let publicAuthPort = ParsePublicAuthPort( requestedPublicAuthPort, currentPublicAuthPort )
+		if ( !publicHost || !publicAuthPort )
+			return { success: false }
+
+		let updatesPublicEndpoint = publicHost != currentPublicHost || publicAuthPort != currentPublicAuthPort
+		let hasValidServerAuthToken = request.query.serverAuthToken == server.serverAuthToken
+		let refreshesPublicEndpoint = ( hasPublicHost || hasPublicAuthPort ) && hasValidServerAuthToken
+		if ( updatesPublicEndpoint && !hasValidServerAuthToken )
+			return { success: false }
+
+		if ( updatesPublicEndpoint || refreshesPublicEndpoint )
+		{
+			let publicAddress = publicHost ? await AsyncResolvePublicAddress( publicHost, request.ip ) : null
+			if ( !publicHost || !publicAuthPort || !publicAddress || !( await AsyncVerifyServer( publicHost, publicAddress, publicAuthPort ) ) )
+				return { success: false }
+
+			server.publicHost = publicHost
+			server.publicAuthPort = publicAuthPort
+			server.publicAddress = publicAddress
+		}
+
+		if ( hasLegacyAuthPort )
+			server.authPort = legacyAuthPort
+
 		// update heartbeat
 		server.lastHeartbeat = Date.now()
 		
 		for ( let key of Object.keys( request.query ) )
 		{
-			if ( key == "id" || key == "port" || key == "authport" || !( key in server ) || request.query[ key ].length >= 512 )
+			if ( !UPDATABLE_SERVER_KEYS.has( key ) || request.query[ key ].length >= 512 )
 				continue
 			
 			if ( key == "playerCount" || key == "maxPlayers" )
 			{
 				server[ key ] = parseInt( request.query[ key ] )
+			}
+			else if ( key == "password" )
+			{
+				server.password = request.query.password
+				server.hasPassword = !!request.query.password
 			}
 			else						//i suppose maybe add the brackets here to as upper one works with it. but actually its fine not to i guess.
 			{

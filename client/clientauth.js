@@ -3,6 +3,7 @@ const crypto = require( "crypto" )
 const { GameServer, GetGameServers } = require( path.join( __dirname, "../shared/gameserver.js" ) )
 const accounts = require( path.join( __dirname, "../shared/accounts.js" ) ) 
 const asyncHttp = require( path.join( __dirname, "../shared/asynchttp.js" ) ) 
+const { GetHostHeader } = require( path.join( __dirname, "../shared/publicendpoint.js" ) )
 
 let shouldRequireSessionToken = process.env.REQUIRE_SESSION_TOKEN = true
 
@@ -123,12 +124,18 @@ module.exports = ( fastify, opts, done ) => {
 		
 		// todo: build persistent data here, rather than sending baseline only
 		let pdata = await accounts.AsyncGetPlayerPersistenceBufferForMods( request.query.id, server.modInfo.Mods.filter( m => !!m.pdiff ).map( m => m.pdiff ) )
+		let publicHost = server.publicHost || server.ip
+		let publicAuthPort = server.publicAuthPort || server.authPort
+		let publicAddress = server.publicAddress || publicHost
 
 		let authResponse = await asyncHttp.request( { 
 			method: "POST", 
-			host: server.ip, 
-			port: server.authPort, 
-			path: `/authenticate_incoming_player?id=${request.query.id}&authToken=${authToken}&serverAuthToken=${server.serverAuthToken}`
+			host: publicAddress,
+			port: publicAuthPort,
+			path: `/authenticate_incoming_player?id=${request.query.id}&authToken=${authToken}&serverAuthToken=${server.serverAuthToken}`,
+			headers: { Host: GetHostHeader( publicHost, publicAuthPort ) },
+			timeout: 10000,
+			maxResponseSize: 65536
 		}, pdata )
 		
 		if ( !authResponse )
@@ -141,7 +148,7 @@ module.exports = ( fastify, opts, done ) => {
 		return {
 			success: true,
 			
-			ip: server.ip,
+			ip: publicHost,
 			port: server.port,
 			authToken: authToken
 		}
